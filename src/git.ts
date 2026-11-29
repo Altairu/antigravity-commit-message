@@ -2,20 +2,91 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type * as vscode from 'vscode';
-import type { DiffSource, ExtensionConfig, GitContext, GitExtensionExports, GitRepository } from './types';
+import { CancelledError } from './copilotCli';
+import type { CancellationLike, DiffSource, ExtensionConfig, GitContext, GitExtensionExports, GitRepository } from './types';
 
 const MAX_META_OUTPUT_CHARS = 512 * 1024;
+const MAX_GIT_STDERR_CHARS = 64 * 1024;
 const MAX_INSTRUCTIONS_CHARS = 4000;
 const MAX_UNTRACKED_FILES = 20;
 const MAX_UNTRACKED_FILE_CHARS = 4000;
+const MAX_UNTRACKED_FILE_BYTES = MAX_UNTRACKED_FILE_CHARS * 4;
+const MAX_INSTRUCTIONS_FILE_BYTES = MAX_INSTRUCTIONS_CHARS * 4;
+
+/**
+ * キャンセルが要求されている場合に CancelledError を投げる
+ */
+function throwIfCancelled(token?: CancellationLike): void {
+  if (token?.isCancellationRequested) {
+    throw new CancelledError();
+  }
+}
+
+/**
+ * NUL 区切りのパス一覧を配列へ変換する
+ */
+export function parseNullSeparatedPaths(output: string, maxItems?: number): string[] {
+  const entries = output.split('\0').filter((entry) => entry.length > 0);
+  return maxItems !== undefined ? entries.slice(0, maxItems) : entries;
+}
+
+/**
+ * 対象パスがリポジトリルート配下に収まっているか判定する
+ */
+export function isPathWithinRoot(
+  rootRealPath: string,
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const normalizedRoot = pathImpl.resolve(rootRealPath);
+  const normalizedTarget = pathImpl.resolve(targetPath);
+
+  const comparableRoot = platform === 'win32' ? normalizedRoot.toLowerCase() : normalizedRoot;
+  const comparableTarget = platform === 'win32' ? normalizedTarget.toLowerCase() : normalizedTarget;
+
+  const rel = pathImpl.relative(comparableRoot, comparableTarget);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${pathImpl.sep}`) && !pathImpl.isAbsolute(rel);
+}
+
+/**
+ * ファイルの先頭から指定バイト数までを読み込む
+ */
+async function readFileHead(filePath: string, maxBytes: number): Promise<{ buffer: Buffer; truncated: boolean }> {
+  if (maxBytes <= 0) {
+    return { buffer: Buffer.alloc(0), truncated: true };
+  }
+
+  const handle = await fs.open(filePath, 'r');
+  try {
+    const readLimit = maxBytes + 1;
+    const buffer = Buffer.allocUnsafe(readLimit);
+    let totalRead = 0;
+
+    while (totalRead < readLimit) {
+      const { bytesRead } = await handle.read(buffer, totalRead, readLimit - totalRead, totalRead);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalRead += bytesRead;
+    }
+
+    if (totalRead > maxBytes) {
+      return { buffer: buffer.subarray(0, maxBytes), truncated: true };
+    }
+    return { buffer: buffer.subarray(0, totalRead), truncated: false };
+  } finally {
+    await handle.close();
+  }
+}
 
 /**
  * 未追跡の新規ファイル内容を統一 diff 風のテキストに整形する
  */
-export function formatUntrackedFileDiff(filePath: string, content: string): string {
+export function formatUntrackedFileDiff(filePath: string, content: string, forceTruncated = false): string {
   const normalized = content.replace(/\r\n/g, '\n');
-  const isTruncated = normalized.length > MAX_UNTRACKED_FILE_CHARS;
-  const body = isTruncated ? normalized.slice(0, MAX_UNTRACKED_FILE_CHARS) : normalized;
+  const isTruncated = forceTruncated || normalized.length > MAX_UNTRACKED_FILE_CHARS;
+  const body = normalized.length > MAX_UNTRACKED_FILE_CHARS ? normalized.slice(0, MAX_UNTRACKED_FILE_CHARS) : normalized;
   const lines = body.split('\n').map((line) => `+${line}`);
   if (isTruncated) {
     lines.push('+... (ファイルが大きいため以降の行を省略しました)');
@@ -69,7 +140,16 @@ export function truncateDiff(diff: string, maxChars: number): { text: string; tr
  * git コマンドをストリーミングで実行して標準出力を返す
  * 出力上限に達した場合はその時点でプロセスを終了し、取得済みデータのみ返す
  */
-function runGitCommand(args: string[], cwd: string, maxOutputChars?: number): Promise<string> {
+function runGitCommand(
+  args: string[],
+  cwd: string,
+  maxOutputChars?: number,
+  token?: CancellationLike
+): Promise<string> {
+  if (token?.isCancellationRequested) {
+    return Promise.reject(new CancelledError());
+  }
+
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['-c', 'core.quotepath=false', '-c', 'core.safecrlf=false', ...args], {
       cwd,
@@ -81,12 +161,18 @@ function runGitCommand(args: string[], cwd: string, maxOutputChars?: number): Pr
     let stderr = '';
     let settled = false;
     let reachedLimit = false;
+    let cancelled = false;
+
+    const cleanup = (): void => {
+      cancelDisposable?.dispose();
+    };
 
     const finishResolve = (output: string): void => {
       if (settled) {
         return;
       }
       settled = true;
+      cleanup();
       resolve(output);
     };
 
@@ -95,14 +181,21 @@ function runGitCommand(args: string[], cwd: string, maxOutputChars?: number): Pr
         return;
       }
       settled = true;
+      cleanup();
       reject(err);
     };
+
+    const cancelDisposable = token?.onCancellationRequested(() => {
+      cancelled = true;
+      child.kill();
+      finishReject(new CancelledError());
+    });
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
 
     child.stdout.on('data', (chunk: string) => {
-      if (reachedLimit) {
+      if (reachedLimit || cancelled) {
         return;
       }
       stdout += chunk;
@@ -115,11 +208,13 @@ function runGitCommand(args: string[], cwd: string, maxOutputChars?: number): Pr
     });
 
     child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
+      if (stderr.length < MAX_GIT_STDERR_CHARS) {
+        stderr += chunk.slice(0, MAX_GIT_STDERR_CHARS - stderr.length);
+      }
     });
 
     child.on('error', (error: NodeJS.ErrnoException) => {
-      if (reachedLimit) {
+      if (reachedLimit || cancelled) {
         return;
       }
       const stderrText = stderr.trim();
@@ -128,6 +223,9 @@ function runGitCommand(args: string[], cwd: string, maxOutputChars?: number): Pr
     });
 
     child.on('close', (code) => {
+      if (cancelled) {
+        return;
+      }
       if (reachedLimit || code === 0) {
         finishResolve(stdout);
         return;
@@ -144,10 +242,18 @@ function runGitCommand(args: string[], cwd: string, maxOutputChars?: number): Pr
 /**
  * 実行エラーを無視して git コマンドを実行し、失敗時は空文字を返す
  */
-async function tryRunGitCommand(args: string[], cwd: string, maxOutputChars?: number): Promise<string> {
+async function tryRunGitCommand(
+  args: string[],
+  cwd: string,
+  maxOutputChars?: number,
+  token?: CancellationLike
+): Promise<string> {
   try {
-    return await runGitCommand(args, cwd, maxOutputChars);
-  } catch {
+    return await runGitCommand(args, cwd, maxOutputChars, token);
+  } catch (error) {
+    if (error instanceof CancelledError) {
+      throw error;
+    }
     return '';
   }
 }
@@ -201,21 +307,35 @@ export async function resolveGitRepository(sourceControl?: vscode.SourceControl)
 /**
  * リポジトリ内の規約ファイルを読み込んで結合する
  */
-async function readInstructionFiles(repoRoot: string, files: string[]): Promise<string> {
+async function readInstructionFiles(
+  repoRootReal: string,
+  files: string[],
+  token?: CancellationLike
+): Promise<string> {
   const chunks: string[] = [];
   let totalLength = 0;
 
   for (const relativePath of files) {
+    throwIfCancelled(token);
+
     const trimmed = relativePath.trim();
-    if (!trimmed) {
+    if (!trimmed || path.isAbsolute(trimmed)) {
       continue;
     }
 
-    const fullPath = path.resolve(repoRoot, trimmed);
+    const candidatePath = path.resolve(repoRootReal, trimmed);
+    if (!isPathWithinRoot(repoRootReal, candidatePath)) {
+      continue;
+    }
+
     try {
-      const content = await fs.readFile(fullPath, 'utf8');
-      const normalized = content.trim();
-      if (!normalized) {
+      const realPath = await fs.realpath(candidatePath);
+      if (!isPathWithinRoot(repoRootReal, realPath)) {
+        continue;
+      }
+
+      const stat = await fs.stat(realPath);
+      if (!stat.isFile()) {
         continue;
       }
 
@@ -224,10 +344,19 @@ async function readInstructionFiles(repoRoot: string, files: string[]): Promise<
         break;
       }
 
+      const { buffer } = await readFileHead(realPath, Math.min(MAX_INSTRUCTIONS_FILE_BYTES, remaining * 4));
+      const normalized = buffer.toString('utf8').trim();
+      if (!normalized) {
+        continue;
+      }
+
       const body = normalized.length > remaining ? normalized.slice(0, remaining) : normalized;
       chunks.push(`# ${trimmed}\n${body}`);
       totalLength += body.length;
-    } catch {
+    } catch (error) {
+      if (error instanceof CancelledError) {
+        throw error;
+      }
       // ファイルが存在しない場合はスキップする
     }
   }
@@ -238,46 +367,81 @@ async function readInstructionFiles(repoRoot: string, files: string[]): Promise<
 /**
  * コミットメッセージ生成に必要な Git コンテキストを収集する
  */
-export async function collectGitContext(repoRoot: string, config: ExtensionConfig): Promise<GitContext> {
+export async function collectGitContext(
+  repoRoot: string,
+  config: ExtensionConfig,
+  token?: CancellationLike
+): Promise<GitContext> {
+  throwIfCancelled(token);
+  const repoRootReal = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot));
+
   const excludeSpecs = buildExcludePathspecs(config.excludePatterns);
   const maxDiffReadChars = config.maxDiffChars + 4096;
 
   let source: DiffSource = 'staged';
-  let stat = (await runGitCommand(['diff', '--cached', '--stat', ...excludeSpecs], repoRoot, MAX_META_OUTPUT_CHARS)).trim();
-  let rawDiff = await runGitCommand(['diff', '--cached', ...excludeSpecs], repoRoot, maxDiffReadChars);
+  let stat = (
+    await runGitCommand(['diff', '--cached', '--stat', ...excludeSpecs], repoRoot, MAX_META_OUTPUT_CHARS, token)
+  ).trim();
+  let rawDiff = await runGitCommand(['diff', '--cached', ...excludeSpecs], repoRoot, maxDiffReadChars, token);
 
   // ステージング差分が空で、未ステージフォールバックが有効な場合のみ未ステージ差分と未追跡ファイルを取得する
   if (!rawDiff.trim() && config.fallbackToUnstaged) {
-    const unstagedStat = (await runGitCommand(['diff', '--stat', ...excludeSpecs], repoRoot, MAX_META_OUTPUT_CHARS)).trim();
-    const unstagedDiff = await runGitCommand(['diff', ...excludeSpecs], repoRoot, maxDiffReadChars);
+    const unstagedStat = (
+      await runGitCommand(['diff', '--stat', ...excludeSpecs], repoRoot, MAX_META_OUTPUT_CHARS, token)
+    ).trim();
+    const unstagedDiff = await runGitCommand(['diff', ...excludeSpecs], repoRoot, maxDiffReadChars, token);
 
     const untrackedOutput = await tryRunGitCommand(
-      ['ls-files', '--others', '--exclude-standard', ...excludeSpecs],
+      ['ls-files', '-z', '--others', '--exclude-standard', ...excludeSpecs],
       repoRoot,
-      MAX_META_OUTPUT_CHARS
+      MAX_META_OUTPUT_CHARS,
+      token
     );
-    const untrackedFiles = untrackedOutput
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .slice(0, MAX_UNTRACKED_FILES);
+    const untrackedFiles = parseNullSeparatedPaths(untrackedOutput, MAX_UNTRACKED_FILES);
 
     const untrackedDiffs: string[] = [];
     const untrackedStatLines: string[] = [];
+    let remainingDiffChars = Math.max(0, maxDiffReadChars - unstagedDiff.trim().length);
 
     for (const relPath of untrackedFiles) {
-      const fullPath = path.resolve(repoRoot, relPath);
+      throwIfCancelled(token);
+      if (remainingDiffChars <= 0) {
+        break;
+      }
+
+      if (path.isAbsolute(relPath)) {
+        continue;
+      }
+
+      const fullPath = path.resolve(repoRootReal, relPath);
+      if (!isPathWithinRoot(repoRootReal, fullPath)) {
+        continue;
+      }
+
       try {
-        const buffer = await fs.readFile(fullPath);
+        const lstat = await fs.lstat(fullPath);
+        if (lstat.isSymbolicLink() || !lstat.isFile()) {
+          continue;
+        }
+
+        const maxBytes = Math.min(MAX_UNTRACKED_FILE_BYTES, remainingDiffChars * 4);
+        const { buffer, truncated: headTruncated } = await readFileHead(fullPath, maxBytes);
+
         // NUL バイトを含む場合はバイナリファイルとみなして中身をスキップする
         if (buffer.includes(0)) {
           untrackedStatLines.push(` ${relPath} | (binary untracked file)`);
           continue;
         }
+
         const content = buffer.toString('utf8');
-        untrackedDiffs.push(formatUntrackedFileDiff(relPath, content));
+        const formatted = formatUntrackedFileDiff(relPath, content, headTruncated);
+        untrackedDiffs.push(formatted);
         untrackedStatLines.push(` ${relPath} | (new untracked file)`);
-      } catch {
+        remainingDiffChars -= formatted.length;
+      } catch (error) {
+        if (error instanceof CancelledError) {
+          throw error;
+        }
         // 読み込みに失敗したファイルはスキップする
       }
     }
@@ -290,14 +454,17 @@ export async function collectGitContext(repoRoot: string, config: ExtensionConfi
     }
   }
 
+  throwIfCancelled(token);
   const { text: diff, truncated: diffTruncated } = truncateDiff(rawDiff.trim(), config.maxDiffChars);
-  const branchName = (await tryRunGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot)).trim();
+  const branchName = (await tryRunGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, undefined, token)).trim();
 
   let recentCommits: string[] = [];
   if (config.recentCommitsCount > 0) {
     const logOutput = await tryRunGitCommand(
       ['log', '-n', String(config.recentCommitsCount), '--pretty=format:%s'],
-      repoRoot
+      repoRoot,
+      undefined,
+      token
     );
     recentCommits = logOutput
       .split(/\r?\n/)
@@ -305,7 +472,7 @@ export async function collectGitContext(repoRoot: string, config: ExtensionConfi
       .filter((line) => line.length > 0);
   }
 
-  const instructionsText = await readInstructionFiles(repoRoot, config.instructionFiles);
+  const instructionsText = await readInstructionFiles(repoRootReal, config.instructionFiles, token);
 
   return {
     branchName,

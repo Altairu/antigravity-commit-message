@@ -81,7 +81,11 @@ export function activate(context: vscode.ExtensionContext): void {
             cancellable: true
           },
           async (_progress, token) => {
-            const gitContext = await collectGitContext(repoRoot, config);
+            const gitContext = await collectGitContext(repoRoot, config, token);
+
+            if (token.isCancellationRequested) {
+              throw new CancelledError();
+            }
 
             if (!gitContext.diff) {
               const message = config.fallbackToUnstaged ? m.noStagedAndUnstaged : m.noStagedOnly;

@@ -1,6 +1,16 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { buildCopilotArgs, classifyCopilotError, classifyCopilotErrorDetail } from '../src/copilotCli';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {
+  buildCopilotArgs,
+  classifyCopilotError,
+  classifyCopilotErrorDetail,
+  ProviderError,
+  resolveCopilotCommand,
+  runCopilotCli
+} from '../src/copilotCli';
 import type { ExtensionConfig } from '../src/types';
 
 /**
@@ -90,5 +100,100 @@ describe('classifyCopilotError', () => {
     const detail = classifyCopilotErrorDetail('Error: No supported model available', '', undefined, 'en');
     assert.equal(detail.kind, 'model_unavailable');
     assert.match(detail.message, /No supported Copilot CLI model was found/);
+  });
+});
+
+describe('resolveCopilotCommand', () => {
+  it('POSIX 環境ではそのままコマンドと引数を返し windowsVerbatimArguments を付けないこと', () => {
+    const resolved = resolveCopilotCommand('copilot', ['--model', 'fusion'], 'linux', {});
+    assert.equal(resolved.command, 'copilot');
+    assert.deepEqual(resolved.args, ['--model', 'fusion']);
+    assert.equal(resolved.windowsVerbatimArguments, undefined);
+  });
+
+  it('Windows 環境でシェルメタ文字入り cliPath を渡しても cmd.exe に展開されないこと', () => {
+    const resolved = resolveCopilotCommand('copilot & echo injected', ['--model', 'fusion'], 'win32', {
+      PATH: '',
+      PATHEXT: '.COM;.EXE;.BAT;.CMD'
+    });
+    assert.equal(resolved.command, 'copilot & echo injected');
+    assert.equal(resolved.windowsVerbatimArguments, undefined);
+  });
+
+  it('Windows 環境で実在する .cmd ラッパーを検出した場合に cmd.exe /d /s /c へ変換すること', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-cmd-test-'));
+    try {
+      const cmdPath = path.join(tmpDir, 'mock-copilot.cmd');
+      await fs.writeFile(cmdPath, '@echo off\r\necho ok\r\n', 'utf8');
+
+      const resolved = resolveCopilotCommand('mock-copilot', ['--model', 'fusion'], 'win32', {
+        PATH: tmpDir,
+        PATHEXT: '.CMD;.EXE',
+        ComSpec: 'C:\\Windows\\System32\\cmd.exe'
+      });
+
+      assert.equal(resolved.command, 'C:\\Windows\\System32\\cmd.exe');
+      assert.equal(resolved.windowsVerbatimArguments, true);
+      assert.equal(resolved.args[0], '/d');
+      assert.equal(resolved.args[1], '/s');
+      assert.equal(resolved.args[2], '/c');
+      assert.ok(resolved.args[3].toLowerCase().includes(cmdPath.toLowerCase()));
+
+      assert.throws(
+        () =>
+          resolveCopilotCommand('mock-copilot', ['--model', 'fusion & calc'], 'win32', {
+            PATH: tmpDir,
+            PATHEXT: '.CMD'
+          }),
+        (err: unknown) => err instanceof ProviderError && err.kind === 'other'
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('runCopilotCli', () => {
+  it('シェルメタ文字を含む cliPath は実行されず not_found エラーになること', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-run-test-'));
+    try {
+      const markerPath = path.join(tmpDir, 'injected.txt');
+      const config = createConfig({ cliPath: `copilot & echo pwn > "${markerPath}"` });
+
+      await assert.rejects(
+        () => runCopilotCli('diff', tmpDir, config),
+        (err: unknown) => err instanceof ProviderError && err.kind === 'not_found'
+      );
+
+      await assert.rejects(() => fs.stat(markerPath));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stdout が設定上限を超えた場合は中断して ProviderError を返すこと', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'copilot-limit-test-'));
+    try {
+      const scriptPath = path.join(tmpDir, 'spam.js');
+      await fs.writeFile(scriptPath, 'process.stdout.write("x".repeat(4096));\n', 'utf8');
+
+      let cliPath: string;
+      if (process.platform === 'win32') {
+        cliPath = path.join(tmpDir, 'spam.cmd');
+        await fs.writeFile(cliPath, `@echo off\r\n"${process.execPath}" "${scriptPath}"\r\n`, 'utf8');
+      } else {
+        cliPath = path.join(tmpDir, 'spam.sh');
+        await fs.writeFile(cliPath, `#!/bin/sh\n"${process.execPath}" "${scriptPath}"\n`, 'utf8');
+        await fs.chmod(cliPath, 0o755);
+      }
+
+      const config = createConfig({ cliPath });
+      await assert.rejects(
+        () => runCopilotCli('diff', process.cwd(), config, undefined, 'ja', { maxStdoutChars: 512 }),
+        (err: unknown) => err instanceof ProviderError && /exceeded 512/.test(err.message)
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });
