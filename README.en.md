@@ -1,6 +1,6 @@
 # Copilot CLI Commit Message
 
-For Japanese documentation, see the bundled `README.md` file.
+For Japanese documentation, see the bundled [README.md](README.md) file.
 
 An extension for Antigravity IDE and VS Code-compatible editors that generates accurate, repository-aware Git commit messages using GitHub Copilot CLI or OpenAI-compatible APIs such as Google Gemini, OpenAI, Ollama, and OpenRouter.
 

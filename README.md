@@ -1,6 +1,6 @@
 # Copilot CLI Commit Message
 
-英語版ドキュメントは同梱の `README.en.md` を参照してください。
+英語版ドキュメントは同梱の [README.en.md](README.en.md) を参照してください。
 
 Antigravity IDE や VS Code 互換エディタ上で、Git の変更差分から高精度なコミットメッセージを生成するための拡張機能です。GitHub Copilot CLI に加えて、Google Gemini や OpenAI や Ollama や OpenRouter などの OpenAI 互換 API にも対応しています。
 
